@@ -1,0 +1,1460 @@
+From 8202f5248744705a3615283753cb82226724cd72 Mon Sep 17 00:00:00 2001
+From: Martin Chen <haochuan.z.chen@intel.com>
+Date: Thu, 17 Sep 2026 13:03:47 +0800
+Subject: [PATCH] train enable
+
+---
+ .../lingbotvla/data/vla_data/base_dataset.py  | 22 ++++-
+ .../lingbotvla/distributed/fsdp/initialize.py |  7 +-
+ .../distributed/fsdp2/clip_grad_norm.py       |  5 +-
+ .../lingbotvla/distributed/parallel_state.py  |  6 +-
+ .../distributed/sequence_parallel/ulysses.py  |  3 +-
+ .../distributed/torch_parallelize.py          | 10 +-
+ .../lingbotvla/models/loader.py               | 18 ++--
+ .../vla/lingbot_vla/modeling_lingbot_vla.py   |  9 +-
+ .../lingbot_vla/modeling_lingbot_vla_v2.py    | 12 ++-
+ .../dino_video/lumos_dinov3/layers/block.py   |  4 +-
+ .../unified_video_vision_transformer.py       | 13 ++-
+ .../vla/vision_models/dino_video/teacher.py   |  8 +-
+ .../models/vla/vision_models/module_utils.py  | 12 ++-
+ .../ops/group_gemm/kernel/group_gemm.py       |  5 +-
+ .../lingbotvla/ops/group_gemm/kernel/moe.py   | 19 ++--
+ .../ops/group_gemm/utils/benchmark_utils.py   | 12 ++-
+ .../lingbotvla/ops/group_gemm/utils/device.py | 22 +++--
+ .../ops/group_gemm/utils/pretuned.py          |  5 +-
+ .../lingbotvla/ops/triton_moe_loss.py         | 11 ++-
+ .../lingbotvla/utils/count_flops.py           |  3 +-
+ .../lingbotvla/utils/dist_utils.py            |  6 +-
+ .../lingbot-vla-v2/lingbotvla/utils/helper.py | 23 +++--
+ .../lingbotvla/utils/import_utils.py          | 76 ++++++++++++++-
+ .../lingbotvla_cli.yaml                       | 30 +++---
+ .../lingbot-vla-v2/requirements-xpu.txt       | 93 +++++++++++++++++++
+ .../scripts/compute_norm_stats.py             | 18 +++-
+ .../tasks/vla/train_lingbotvla.py             | 44 ++++++---
+ .../external_models/lingbot-vla-v2/train.sh   | 60 +++++++++---
+ 28 files changed, 426 insertions(+), 130 deletions(-)
+ create mode 100644 kuavo_model/external_models/lingbot-vla-v2/requirements-xpu.txt
+
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/data/vla_data/base_dataset.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/data/vla_data/base_dataset.py
+index cee701c..47b5c5f 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/data/vla_data/base_dataset.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/data/vla_data/base_dataset.py
+@@ -24,7 +24,11 @@ from torchvision.transforms.v2 import Resize
+ try:
+     from lerobot.datasets.lerobot_dataset import LeRobotDataset as BaseLeRobotDataset
+     from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+-    from lerobot.datasets.utils import hf_transform_to_torch
++    try:
++        from lerobot.datasets.utils import hf_transform_to_torch
++    except ImportError:
++        # lerobot >= 0.6 moved it to io_utils
++        from lerobot.datasets.io_utils import hf_transform_to_torch
+     LEROBOT_DATASET_API = "v3"
+ except ImportError:
+     from lerobot.common.datasets.lerobot_dataset import LeRobotDataset as BaseLeRobotDataset
+@@ -58,7 +62,13 @@ def _get_task_name(tasks, task_idx):
+ def _resolve_lerobot_location(repo_id):
+     repo_path = Path(repo_id).expanduser()
+     if repo_path.exists():
+-        return repo_path.name, repo_path
++        name = repo_path.name
++        # The LeRobot root may be nested in a `lerobot/` subdirectory, as in the
++        # LET-KUAVO-VLA dataset layout. Descend so `root/meta/info.json` resolves;
++        # otherwise load_metadata() fails and lerobot falls back to the HF Hub.
++        if not (repo_path / "meta").is_dir() and (repo_path / "lerobot" / "meta").is_dir():
++            repo_path = repo_path / "lerobot"
++        return name, repo_path
+     return repo_id, None
+ 
+ 
+@@ -218,11 +228,15 @@ class VLADataset(Dataset):
+         self.dataset_meta = LeRobotDatasetMetadata(**metadata_kwargs)
+         merged_delta = {**self.get_delta_timestamps(), **self.get_video_delta_timestamps()}
+ 
++        dataset_kwargs = _filter_supported_kwargs(
++            BaseLeRobotDataset.__init__,
++            {"repo_id": lerobot_repo_id, "root": lerobot_root},
++        )
+         self.dataset = LeRobotDataset(
+-            repo_id=repo_id,
+             image_transforms=Resize(image_size),
+             delta_timestamps=merged_delta,
+-            load_image=load_image
++            load_image=load_image,
++            **dataset_kwargs,
+         )
+ 
+         self.return_item = return_item
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp/initialize.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp/initialize.py
+index b5ef267..e9c071d 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp/initialize.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp/initialize.py
+@@ -26,6 +26,7 @@ from safetensors.torch import load_file
+ from torch.distributed._tensor import Replicate, Shard
+ 
+ from ...utils import logging
++from ...utils.import_utils import get_device_module
+ from ..parallel_plan import SpecInfo
+ 
+ 
+@@ -67,7 +68,7 @@ def parallel_load_safetensors(
+     ckpt_chunks = [ckpt_chunks[i * size : (i + 1) * size] for i in range(world_size)]
+ 
+     shard_states = {}
+-    device = torch.cuda.current_device()
++    device = get_device_module().current_device()
+     for rank, files in enumerate(ckpt_chunks):
+         if rank == dist.get_rank():
+             for file in files:
+@@ -131,7 +132,7 @@ def parallel_init_fsdp_fn(
+         Returns:
+             torch.Tensor: The full tensor.
+         """
+-        device = torch.cuda.current_device()
++        device = get_device_module().current_device()
+         if isinstance(spec_info.placement, Replicate):
+             return torch.empty_like(param.data, device=device)
+         else:
+@@ -172,7 +173,7 @@ def parallel_init_fsdp_fn(
+         Returns:
+             torch.Tensor: The synchronized state tensor.
+         """
+-        device = torch.cuda.current_device()
++        device = get_device_module().current_device()
+         if is_param:
+             param = torch.nn.Parameter(torch.empty_like(state.data, device=device), requires_grad=state.requires_grad)
+         else:  # buffer
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp2/clip_grad_norm.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp2/clip_grad_norm.py
+index 23546ee..d11fa5e 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp2/clip_grad_norm.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/fsdp2/clip_grad_norm.py
+@@ -11,6 +11,7 @@ from torch.utils._foreach_utils import (
+ )
+ 
+ from ..parallel_state import get_parallel_state
++from ...utils.import_utils import get_accelerator_type
+ from ...utils.logging import get_logger
+ 
+ 
+@@ -98,7 +99,7 @@ def _local_pth_sum(params: List[torch.nn.Parameter], p: float) -> torch.Tensor:
+         for g in grads
+     ]
+ 
+-    default_device = grads_local[0].device if len(grads_local) > 0 else torch.device("cuda")
++    default_device = grads_local[0].device if len(grads_local) > 0 else torch.device(get_accelerator_type())
+     res = torch.tensor(0.0, device=default_device, dtype=torch.float32)
+ 
+     with torch.no_grad():
+@@ -132,6 +133,6 @@ def _local_max(params: List[torch.nn.Parameter]) -> torch.Tensor:
+         gn = torch.max(torch.abs(g_local.detach().to(torch.float32)))
+         mx = torch.maximum(mx, gn)
+     if mx is None:
+-        dev = torch.device("cuda")
++        dev = torch.device(get_accelerator_type())
+         mx = torch.tensor(0.0, device=dev, dtype=torch.float32)
+     return mx
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/parallel_state.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/parallel_state.py
+index e78a67b..a8ea5e6 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/parallel_state.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/parallel_state.py
+@@ -25,7 +25,7 @@ import torch
+ from torch import distributed as dist
+ 
+ from ..utils import logging
+-from ..utils.import_utils import is_torch_npu_available, is_torch_version_greater_than
++from ..utils.import_utils import get_accelerator_type, is_torch_version_greater_than
+ 
+ 
+ if is_torch_version_greater_than("2.4"):
+@@ -85,7 +85,7 @@ class ParallelState:
+     cp_size: int = 1
+     ulysses_size: int = 1
+     dp_mode: Literal["ddp", "fsdp1", "fsdp2"] = "fsdp1"
+-    device_type: str = "npu" if is_torch_npu_available() else "cuda"
++    device_type: str = get_accelerator_type()
+     include_sp_in_fsdp: bool = True
+     device_mesh: Optional["DeviceMesh"] = None
+     ep_fsdp_device_mesh: Optional["DeviceMesh"] = None
+@@ -451,7 +451,7 @@ def init_parallel_state(
+         return
+ 
+     if device_type is None:
+-        device_type = "npu" if is_torch_npu_available() else "cuda"
++        device_type = get_accelerator_type()
+ 
+     # Set dp_shard_size to dp_size if dp_shard_size and dp_replicate_size are not set when dp enabled
+     if dp_size > 1 and dp_shard_size == 1 and dp_replicate_size == 1:
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/sequence_parallel/ulysses.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/sequence_parallel/ulysses.py
+index e87167c..7e673f9 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/sequence_parallel/ulysses.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/sequence_parallel/ulysses.py
+@@ -24,6 +24,7 @@ from .comm import (
+     get_ulysses_sequence_parallel_group,
+     get_ulysses_sequence_parallel_world_size,
+ )
++from ...utils.import_utils import get_device_module
+ from .utils import (
+     pad_tensor,
+     unpad_tensor,
+@@ -55,7 +56,7 @@ def _all_gather_into_tensor(
+     group = get_ulysses_sequence_parallel_group() if group is None else group
+     sp_world_size = dist.get_world_size(group)
+     dim_size[0] = dim_size[0] * sp_world_size
+-    output = torch.empty(dim_size, dtype=x.dtype, device=torch.cuda.current_device())
++    output = torch.empty(dim_size, dtype=x.dtype, device=get_device_module().current_device())
+     dist.all_gather_into_tensor(output, x, group=group)
+     return output
+ 
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/torch_parallelize.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/torch_parallelize.py
+index 5db3bb9..37dc04b 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/torch_parallelize.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/distributed/torch_parallelize.py
+@@ -28,7 +28,7 @@ from torch.utils.checkpoint import create_selective_checkpoint_contexts, noop_co
+ 
+ from ..models import load_model_weights
+ from ..utils import logging
+-from ..utils.import_utils import is_torch_version_greater_than
++from ..utils.import_utils import get_device_module, is_torch_version_greater_than, resolve_device
+ from .checkpoint import CheckpointFunction
+ from .fsdp import (
+     clip_grad_norm_,
+@@ -368,12 +368,12 @@ def build_parallelize_model(
+             if kwargs.get("init_device") == "meta":
+                 if weights_path is None:
+                     # shard init empty model with fsdp2
+-                    model.to_empty(device="cuda")
++                    model.to_empty(device=resolve_device("cuda"))
+                     model.init_weights()
+                 else:
+                     from torch.distributed.tensor import distribute_tensor
+ 
+-                    load_model_weights(model, weights_path, "cuda", dtensor_factory=distribute_tensor)
++                    load_model_weights(model, weights_path, resolve_device("cuda"), dtensor_factory=distribute_tensor)
+ 
+         elif parallel_state.dp_mode == "fsdp1":
+             wrap_policy = partial(
+@@ -389,7 +389,7 @@ def build_parallelize_model(
+             fsdp_kwargs = {
+                 "auto_wrap_policy": wrap_policy,
+                 "ignored_states": fsdp_no_shard_states,
+-                "device_id": torch.cuda.current_device(),
++                "device_id": get_device_module().current_device(),
+                 "sharding_strategy": strategy if enable_full_shard else ShardingStrategy.NO_SHARD,
+                 "use_orig_params": True,
+             }
+@@ -414,7 +414,7 @@ def build_parallelize_model(
+                 logger.info_rank0("Enable rank0-only initialization.")
+                 fsdp_kwargs["sync_module_states"] = True
+                 if parallel_state.global_rank != 0:
+-                    fsdp_kwargs["param_init_fn"] = init_fsdp_fn(model, device="cuda")
++                    fsdp_kwargs["param_init_fn"] = init_fsdp_fn(model, device=resolve_device("cuda"))
+             elif kwargs.get("init_device") == "meta":
+                 # assert weights_path is not None, "`weights_path` must be provided when `init_device=meta` for fsdp1."
+ 
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/loader.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/loader.py
+index a514ae1..d51a4fa 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/loader.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/loader.py
+@@ -18,10 +18,16 @@
+ from abc import ABC
+ 
+ import torch
+-from transformers import AutoModel, AutoModelForCausalLM, AutoModelForVision2Seq, PreTrainedModel
++from transformers import AutoModel, AutoModelForCausalLM, PreTrainedModel
++
++try:
++    from transformers import AutoModelForVision2Seq
++except ImportError:
++    # transformers >= 5 renamed it to AutoModelForImageTextToText
++    from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
+ from transformers.modeling_utils import no_init_weights
+ from ..utils import logging
+-from ..utils.import_utils import is_torch_npu_available, is_vescale_available
++from ..utils.import_utils import is_vescale_available, resolve_device
+ from .module_utils import init_empty_weights, load_model_weights
+ from .registry import get_registry
+ from abc import ABC, abstractmethod
+@@ -53,7 +59,7 @@ class HuggingfaceLoader(BaseModelLoader):
+         else:
+             load_class = AutoModel
+ 
+-        init_device = kwargs.pop("init_device", "cuda")
++        init_device = resolve_device(kwargs.pop("init_device", "cuda"))
+         weights_path = kwargs.pop("weights_path", None)
+         empty_init = kwargs.pop("empty_init", False)
+ 
+@@ -65,8 +71,6 @@ class HuggingfaceLoader(BaseModelLoader):
+         )
+ 
+         if weights_path is None:  # init empty model from config
+-            if is_torch_npu_available() and init_device == "cuda":
+-                init_device = "npu"
+             if init_device == "meta":
+                 with torch.device(init_device), no_init_weights():
+                     logger.info_rank0("Init empty model on meta device from config without init_weights.")
+@@ -98,7 +102,7 @@ class CustomizedModelingLoader(BaseModelLoader):
+     def load_model(self, init_kwargs: dict, **kwargs):
+         init_kwargs.pop("trust_remote_code", True)
+ 
+-        init_device = kwargs.pop("init_device", "cuda")
++        init_device = resolve_device(kwargs.pop("init_device", "cuda"))
+         weights_path = kwargs.pop("weights_path", None)
+         empty_init = kwargs.pop("empty_init", False)
+         vlm_repo_id = kwargs.pop("vlm_repo_id", None)
+@@ -114,8 +118,6 @@ class CustomizedModelingLoader(BaseModelLoader):
+         )
+ 
+         if weights_path is None:  # init empty model from config
+-            if is_torch_npu_available() and init_device == "cuda":
+-                init_device = "npu"
+             if init_device == "meta":
+                 with torch.device(init_device), no_init_weights():
+                     logger.info_rank0("Init empty model on meta device from config without init_weights.")
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla.py
+index 4f5b815..311f6fd 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla.py
+@@ -57,6 +57,7 @@ from .flex_attention import build_block_mask, flex_attention_with_block_mask
+ import time
+ 
+ from lingbotvla.models.loader import LingBotVLAWeightLoader
++from lingbotvla.utils.import_utils import resolve_attn_implementation
+ from lingbotvla.models.vla.vision_models.align_heads.depth_head import TaskTokenDepthHead
+ from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
+     Qwen2ForCausalLM,
+@@ -301,12 +302,14 @@ class QwenvlWithExpertModel(PreTrainedModel):
+         if self.config.vocab_size != 0 and self.config.vocab_size != 257152 and vlm_config.vocab_size != self.config.vocab_size:
+             vlm_config.vocab_size = self.config.vocab_size
+         print(f'====Vocabulary Size is {vlm_config.vocab_size}====')
+-        vlm_config._attn_implementation = "flash_attention_2"
+-        vlm_config.vision_config._attn_implementation = self.config.vit_attn_implementation
++        vlm_config._attn_implementation = resolve_attn_implementation("flash_attention_2")
++        vlm_config.vision_config._attn_implementation = resolve_attn_implementation(
++            self.config.vit_attn_implementation
++        )
+         self.qwenvl = Qwen2_5_VLForConditionalGeneration._from_config(vlm_config)
+         if self.config.use_lm_head:
+             self.qwenvl.tie_weights()
+-        self.config.qwen_expert_config._attn_implementation = "flash_attention_2"
++        self.config.qwen_expert_config._attn_implementation = resolve_attn_implementation("flash_attention_2")
+         self.qwen_expert = Qwen2ForCausalLM._from_config(self.config.qwen_expert_config, eval=eval)
+ 
+         if getattr(self.config, 'adanorm_time', False):
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py
+index 44ccf04..a7c1c0a 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py
+@@ -33,6 +33,7 @@ from .utils import (
+ )
+ from .flex_attention import build_block_mask, flex_attention_forward, flex_attention_with_block_mask
+ from lingbotvla.models.loader import LingBotVLAWeightLoader
++from lingbotvla.utils.import_utils import resolve_attn_implementation
+ from lingbotvla.ops.triton_moe_loss import triton_sequence_wise_balance_loss
+ from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
+     Qwen2ForCausalLM,
+@@ -127,14 +128,17 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
+         vlm_config = AutoConfig.from_pretrained(self.config.tokenizer_path)
+         if self.config.vocab_size not in (0, 257152):
+             vlm_config.text_config.vocab_size = self.config.vocab_size
+-        vlm_config._attn_implementation = "flash_attention_2"
+-        vlm_config.text_config._attn_implementation = "flash_attention_2"
+-        vlm_config.vision_config._attn_implementation = self.config.vit_attn_implementation
++        vlm_attn = resolve_attn_implementation("flash_attention_2")
++        vlm_config._attn_implementation = vlm_attn
++        vlm_config.text_config._attn_implementation = vlm_attn
++        vlm_config.vision_config._attn_implementation = resolve_attn_implementation(
++            self.config.vit_attn_implementation
++        )
+         self.qwenvl = Qwen3VLForConditionalGeneration._from_config(vlm_config)
+         if self.config.use_lm_head:
+             self.qwenvl.tie_weights()
+ 
+-        self.config.qwen_expert_config._attn_implementation = "flash_attention_2"
++        self.config.qwen_expert_config._attn_implementation = resolve_attn_implementation("flash_attention_2")
+         self.qwen_expert = Qwen2ForCausalLM._from_config(self.config.qwen_expert_config, eval=eval)
+ 
+         if getattr(self.config, "adanorm_time", False):
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/layers/block.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/layers/block.py
+index f600714..3c3559f 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/layers/block.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/layers/block.py
+@@ -225,7 +225,6 @@ class SelfAttentionBlock(nn.Module):
+     ) -> Tensor:
+         """Packed varlen forward path for NaViT."""
+         from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers.attention import rope_apply
+-        from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers.flash_attention_packed import flash_attention3_varlen
+ 
+         attn = self.attn
+         x_normed = self.norm1(x)
+@@ -261,6 +260,9 @@ class SelfAttentionBlock(nn.Module):
+                 shapes, crops_per_shape, n_prefix, block_masks,
+             )
+         else:
++            # FA3 backend is Hopper/CUDA-only; import here so the flex/sdpa modes
++            # work on platforms where it is not installed.
++            from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers.flash_attention_packed import flash_attention3_varlen
+             attn_out = flash_attention3_varlen(
+                 q.contiguous(), k.contiguous(), v.contiguous(),
+                 cu_seqlens, max_seqlen,
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/models/unified_video_vision_transformer.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/models/unified_video_vision_transformer.py
+index f2ea1e3..535aa51 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/models/unified_video_vision_transformer.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/lumos_dinov3/models/unified_video_vision_transformer.py
+@@ -13,7 +13,12 @@ import torch
+ import torch.nn.init
+ from torch import Tensor, nn
+ 
+-from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers.flash_attention import flash_attention3
++try:
++    from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers.flash_attention import flash_attention3
++except ImportError:
++    # FA3 is Hopper/CUDA-only and ships separately; only FlashSelfAttention3
++    # needs it, so let the other attention_modes import this module.
++    flash_attention3 = None
+ from lingbotvla.models.vla.vision_models.dino_video.lumos_dinov3.layers import (
+     LayerScale,
+     Mlp,
+@@ -58,6 +63,12 @@ class FlashSelfAttention3(SelfAttention):
+             k = k.contiguous()
+             v = v.contiguous()
+ 
++        if flash_attention3 is None:
++            raise ImportError(
++                "FlashSelfAttention3 requires the FA3 backend "
++                "(lumos_dinov3.layers.flash_attention), which is unavailable on this "
++                "platform. Use attention_mode='flex_block_causal' or 'sdpa_block_causal'."
++            )
+         x = flash_attention3(q, k, v)
+         return x.reshape(B, N, C)
+ 
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/teacher.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/teacher.py
+index 70fed3a..f4d6d90 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/teacher.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/dino_video/teacher.py
+@@ -3,6 +3,8 @@ from __future__ import annotations
+ import torch
+ from torch import nn
+ 
++from lingbotvla.utils.import_utils import get_accelerator_type
++
+ 
+ def _config_get(config, key, default=None):
+     if config is None:
+@@ -20,7 +22,7 @@ class DinoVideoTeacher(nn.Module):
+         attention_mode: str = "flex_block_causal",
+         input_size: int = 256,
+         n_blocks: int = 1,
+-        device: str | torch.device = "cuda",
++        device: str | torch.device | None = None,
+         cls_pool: str = "mean",
+         effective_fps: float | None = None,
+     ) -> None:
+@@ -30,7 +32,7 @@ class DinoVideoTeacher(nn.Module):
+         self.attention_mode = attention_mode
+         self.input_size = input_size
+         self.n_blocks = n_blocks
+-        self.device = torch.device(device)
++        self.device = torch.device(device if device is not None else get_accelerator_type())
+         self.cls_pool = cls_pool
+         self.effective_fps = float(effective_fps) if effective_fps is not None else None
+         if self.effective_fps is not None and self.effective_fps <= 0:
+@@ -140,7 +142,7 @@ def build_dino_video_teacher(config) -> DinoVideoTeacher:
+         attention_mode=_config_get(config, "attention_mode", "flex_block_causal"),
+         input_size=int(_config_get(config, "input_size", 256)),
+         n_blocks=int(_config_get(config, "n_blocks", 1)),
+-        device=_config_get(config, "device", "cuda"),
++        device=_config_get(config, "device", None),
+         cls_pool=_config_get(config, "cls_pool", "mean"),
+         effective_fps=_config_get(config, "effective_fps", _config_get(config, "fps", None)),
+     )
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/module_utils.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/module_utils.py
+index fa87fe9..b99d2fa 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/module_utils.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/models/vla/vision_models/module_utils.py
+@@ -11,6 +11,8 @@ import matplotlib
+ import einops
+ from PIL import Image, ImageDraw
+ 
++from lingbotvla.utils.import_utils import get_accelerator_type
++
+ _VISION_MODELS_DIR = Path(__file__).resolve().parent
+ for _DEPTH_PACKAGE_DIR in (
+     _VISION_MODELS_DIR / "lingbot-depth",
+@@ -23,8 +25,10 @@ try:
+     from mdm.model.v2 import MDMModel as v2_morgbd
+     from moge.model.v2 import MoGeModel as v2
+     from moge.utils.vis import colorize_depth
+-except:
+-    print('Load MoGe Module Failed!!')
++except Exception as _moge_import_error:
++    # Report why: otherwise build_depth_model() fails later with an opaque
++    # `NameError: name 'v2' is not defined`.
++    print(f'Load MoGe Module Failed!! {type(_moge_import_error).__name__}: {_moge_import_error}')
+ 
+ def make_grid(images, pil_images):
+     # Assuming each image is the same size
+@@ -77,13 +81,13 @@ def build_depth_model(config):
+     moge_model = v2.from_pretrained(config['depth']['moge_path'])
+     for p in moge_model.parameters():
+         p.requires_grad = False
+-    moge_model.cuda()
++    moge_model.to(get_accelerator_type())
+     moge_model.eval()
+ 
+     morgbd_model = v2_morgbd.from_pretrained(config['depth']['morgbd_path'])
+     for p in morgbd_model.parameters():
+         p.requires_grad = False
+-    morgbd_model.cuda()
++    morgbd_model.to(get_accelerator_type())
+     morgbd_model.eval()
+     return moge_model, morgbd_model
+ 
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/group_gemm.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/group_gemm.py
+index cdb75c7..8e3db51 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/group_gemm.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/group_gemm.py
+@@ -19,6 +19,7 @@ import triton
+ import triton.language as tl
+ 
+ from ..utils.pretuned import algo_key_scaled, pretuned
++from ....utils.import_utils import get_device_module
+ from .triton_utils.activation import (
+     ActivationType,
+     activation_fwd,
+@@ -203,7 +204,7 @@ def group_gemm_same_nk(
+     if save_activation:
+         act = torch.empty_like(c)
+ 
+-    with torch.cuda.device(a.device):
++    with get_device_module().device(a.device):
+         group_gemm_same_nk_kernel[
+             lambda x: (
+                 triton.cdiv(max_M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]),
+@@ -375,7 +376,7 @@ def group_gemm_same_mn(
+     assert len(cumsum_K) == c.shape[0], f"{len(cumsum_K), c.shape}"
+     assert a.is_contiguous() and b.is_contiguous() and c.is_contiguous(), "Not implemented: Noncontiguous input."
+ 
+-    with torch.cuda.device(a.device):
++    with get_device_module().device(a.device):
+         group_gemm_same_mn_kernel[
+             lambda x: (
+                 triton.cdiv(M, x["BLOCK_M"]) * triton.cdiv(N, x["BLOCK_N"]),
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/moe.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/moe.py
+index 42c3d00..6362be9 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/moe.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/kernel/moe.py
+@@ -17,6 +17,7 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from ....utils.import_utils import get_device_module, is_accelerator_tensor
+ from .triton_utils.memory import (
+     load_with_pred_1d,
+     store_with_pred_1d,
+@@ -55,7 +56,7 @@ def expert_histogram(input: torch.Tensor, num_bins: int) -> torch.Tensor:
+     probably should go for some other histogram method.
+     """
+ 
+-    assert input.is_cuda
++    assert is_accelerator_tensor(input)
+     assert input.dtype == torch.int32 or input.dtype == torch.int64
+     assert input.numel() < (1 << 31) - 1, "Too many elements."
+     flattened = input.flatten().contiguous()
+@@ -68,7 +69,7 @@ def expert_histogram(input: torch.Tensor, num_bins: int) -> torch.Tensor:
+     BLOCK_SIZE = 1024
+     num_elts = flattened.numel()
+     grid = (triton.cdiv(num_elts, BLOCK_SIZE),)
+-    with torch.cuda.device(input.device):
++    with get_device_module().device(input.device):
+         _expert_histogram_kernel[grid](
+             out_ptr=out,
+             x_ptr=flattened,
+@@ -126,7 +127,7 @@ def _moe_gather_kernel(
+ 
+ 
+ def moe_gather(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
+-    assert x.is_cuda and index.is_cuda
++    assert is_accelerator_tensor(x) and is_accelerator_tensor(index)
+     M, topk = index.shape
+     assert x.shape[0] == M * topk
+     N = x.shape[1]
+@@ -137,7 +138,7 @@ def moe_gather(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
+     out = torch.empty(M, N, dtype=out_dtype, device=x.device)
+ 
+     grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa
+-    with torch.cuda.device(x.device):
++    with get_device_module().device(x.device):
+         _moe_gather_kernel[grid](
+             x,
+             out,
+@@ -209,7 +210,7 @@ def _moe_add_gather_kernel(
+ 
+ 
+ def moe_add_gather(x: torch.Tensor, y: torch.Tensor, index: torch.Tensor, out_dtype=None):
+-    assert x.is_cuda and y.is_cuda and index.is_cuda
++    assert is_accelerator_tensor(x) and is_accelerator_tensor(y) and is_accelerator_tensor(index)
+     assert x.shape == y.shape
+     assert x.dtype == y.dtype
+     M, topk = index.shape
+@@ -223,7 +224,7 @@ def moe_add_gather(x: torch.Tensor, y: torch.Tensor, index: torch.Tensor, out_dt
+     out = torch.empty(M, N, dtype=out_dtype, device=x.device)
+ 
+     grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa
+-    with torch.cuda.device(x.device):
++    with get_device_module().device(x.device):
+         _moe_add_gather_kernel[grid](
+             x,
+             y,
+@@ -299,7 +300,7 @@ def _moe_scatter_kernel(
+ 
+ 
+ def moe_scatter(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
+-    assert x.is_cuda and index.is_cuda
++    assert is_accelerator_tensor(x) and is_accelerator_tensor(index)
+     assert x.shape[0] == index.shape[0]
+ 
+     assert x.device == index.device, f"x.device = {x.device}, index.device = {index.device}"
+@@ -311,7 +312,7 @@ def moe_scatter(x: torch.Tensor, index: torch.Tensor, out_dtype=None):
+     assert lambda: index.unique().numel() == M * topk, "Holes in output?"
+ 
+     grid = lambda meta: (M, triton.cdiv(N, meta["BLOCK_N"]))  # noqa
+-    with torch.cuda.device(x.device):
++    with get_device_module().device(x.device):
+         _moe_scatter_kernel[grid](
+             x,
+             out,
+@@ -404,7 +405,7 @@ def moe_index_compute(experts_for_tokens: torch.Tensor, expert_histogram_cumsum:
+     histogram_cumsum_copy = expert_histogram_cumsum.clone().detach()  # Temporary workspace.
+     indices = torch.empty_like(experts_for_tokens, dtype=int)
+ 
+-    with torch.cuda.device(experts_for_tokens.device):
++    with get_device_module().device(experts_for_tokens.device):
+         _moe_index_compute_kernel[(triton.cdiv(experts_for_tokens.numel(), BLOCK_SIZE),)](
+             indices_ptr=indices,
+             experts_for_tokens_ptr=experts_for_tokens,
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/benchmark_utils.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/benchmark_utils.py
+index fa9f888..103d6e1 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/benchmark_utils.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/benchmark_utils.py
+@@ -19,6 +19,7 @@ from typing import Callable, Optional
+ import torch
+ import torch.testing
+ 
++from ....utils.import_utils import get_device_module
+ from . import envvars
+ from . import logger as blog
+ 
+@@ -38,20 +39,23 @@ def _benchmark_fn(f, repeats):
+         repeats = 1
+         warmup_repeats = 0
+ 
+-    start_event = [torch.cuda.Event(enable_timing=True) for _ in range(repeats)]
+-    end_event = [torch.cuda.Event(enable_timing=True) for _ in range(repeats)]
++    device_module = get_device_module()
++    start_event = [device_module.Event(enable_timing=True) for _ in range(repeats)]
++    end_event = [device_module.Event(enable_timing=True) for _ in range(repeats)]
+     for _ in range(warmup_repeats):
+         f()
+ 
+     if not envvars.benchmarking_minimal_run():
+         # Tens of milliseconds, should be sufficient for CPU to catch up.
+-        torch.cuda._sleep(50_000_000)
++        # _sleep is a CUDA-only debug hook; other backends just skip the pad.
++        if hasattr(device_module, "_sleep"):
++            device_module._sleep(50_000_000)
+ 
+     for i in range(repeats):
+         start_event[i].record()
+         f()
+         end_event[i].record()
+-    torch.cuda.synchronize()
++    device_module.synchronize()
+ 
+     durations = sorted([start_event[i].elapsed_time(end_event[i]) for i in range(repeats)])
+     if repeats >= 10:  # We only preserve 25% to 75% timings.
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/device.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/device.py
+index 978621e..262525f 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/device.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/device.py
+@@ -19,13 +19,19 @@ from functools import lru_cache
+ def get_device_key() -> str:
+     import torch
+ 
+-    if torch.cuda.get_device_capability() == (8, 0):
+-        return "A100"  # A30 is treated the same way as A100 for the moment.
++    if torch.cuda.is_available():
++        if torch.cuda.get_device_capability() == (8, 0):
++            return "A100"  # A30 is treated the same way as A100 for the moment.
+ 
+-    if torch.cuda.get_device_capability() == (9, 0):
+-        return "H100"
++        if torch.cuda.get_device_capability() == (9, 0):
++            return "H100"
+ 
+-    name = torch.cuda.get_device_name()
+-    if name.startswith("NVIDIA "):
+-        name = name[len("NVIDIA ") :]
+-    return name
++        name = torch.cuda.get_device_name()
++        if name.startswith("NVIDIA "):
++            name = name[len("NVIDIA ") :]
++        return name
++
++    if hasattr(torch, "xpu") and torch.xpu.is_available():
++        return torch.xpu.get_device_name()
++
++    return "cpu"
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/pretuned.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/pretuned.py
+index d21714a..dbb2224 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/pretuned.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/group_gemm/utils/pretuned.py
+@@ -17,6 +17,7 @@ import triton
+ from ....utils import logging
+ from . import envvars
+ from .config import load_all_configs_for
++from .device import get_device_key
+ from .kernel import innermost_fn, qualified_name
+ 
+ 
+@@ -98,12 +99,10 @@ def pretuned(*, algo_key=None, fallback=None):
+             # as `fallback` provided to `pretuned`. The latter is used when we're running on an untuned
+             # device, while the former is just a catch-all for a specific device.
+             if not envvars.is_untuned_warning_suppressed():
+-                import torch
+-
+                 logger.debug(
+                     f"No pre-tuned hyperparameter for kernel [{name}], using fallback config, "
+                     "performance may suffer. You may have triton version or device name mismatch. "
+-                    f"You have triton=={triton.__version__} and device name [{torch.cuda.get_device_name()}]",
++                    f"You have triton=={triton.__version__} and device name [{get_device_key()}]",
+                 )
+             configs.update({CATCH_ALL_ALGO_KEY: fallback})
+ 
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/triton_moe_loss.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/triton_moe_loss.py
+index 29eb249..b0680d5 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/triton_moe_loss.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/ops/triton_moe_loss.py
+@@ -34,6 +34,8 @@ import torch
+ import torch.nn.functional as F
+ from typing import List, Optional, Tuple, Union
+ 
++from lingbotvla.utils.import_utils import get_accelerator_type, is_accelerator_tensor
++
+ 
+ def _next_power_of_2(n: int) -> int:
+     """Return the smallest power of 2 >= n."""
+@@ -412,7 +414,7 @@ def triton_sequence_wise_balance_loss(
+ 
+     # ── Step 4: f_i (no gradient needed) ──
+     with torch.no_grad():
+-        if _HAS_TRITON and all_logits.is_cuda:
++        if _HAS_TRITON and is_accelerator_tensor(all_logits):
+             f_i = _triton_segment_f_i(all_logits, seg_starts, seg_lengths_t, top_k)
+         else:
+             f_i = _vectorized_segment_f_i(all_logits, seg_starts, seg_lengths_t, top_k)
+@@ -474,7 +476,7 @@ def triton_load_balancing_loss_func(
+ 
+     # ── Step 3: tokens_per_expert (no gradient) ──
+     with torch.no_grad():
+-        if _HAS_TRITON and routing_weights.is_cuda:
++        if _HAS_TRITON and is_accelerator_tensor(routing_weights):
+             tokens_per_expert = _triton_topk_count(routing_weights, top_k, flat_mask)
+         else:
+             tokens_per_expert = _vectorized_topk_count(routing_weights, top_k, flat_mask)
+@@ -539,7 +541,7 @@ def _fallback_per_layer(
+ 
+             # f_i (no gradient)
+             with torch.no_grad():
+-                if _HAS_TRITON and logits.is_cuda:
++                if _HAS_TRITON and is_accelerator_tensor(logits):
+                     f_i = _triton_segment_f_i(logits, seg_starts, seg_lengths_t, top_k)
+                 else:
+                     f_i = _vectorized_segment_f_i(logits, seg_starts, seg_lengths_t, top_k)
+@@ -575,7 +577,7 @@ def _test_alignment(
+     top_k: int = 8,
+     num_layers: int = 4,
+     num_seqs: int = 8,
+-    device: str = "cuda",
++    device: str = None,
+ ):
+     """Verify that triton_loss functions match the original loss.py numerically.
+ 
+@@ -587,6 +589,7 @@ def _test_alignment(
+         sequence_wise_balance_loss,
+     )
+ 
++    device = device or get_accelerator_type()
+     torch.manual_seed(42)
+ 
+     # Generate random per-sequence lengths
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/count_flops.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/count_flops.py
+index 83299ad..30f5c1c 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/count_flops.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/count_flops.py
+@@ -17,6 +17,7 @@ import torch
+ from transformers import PretrainedConfig
+ 
+ from . import logging
++from .import_utils import get_device_module
+ 
+ 
+ logger = logging.get_logger(__name__)
+@@ -33,7 +34,7 @@ def get_device_flops(unit="T"):
+             ptr += 1
+         return number
+ 
+-    device_name = torch.cuda.get_device_name()
++    device_name = get_device_module().get_device_name()
+     flops = float("inf")  # INF flops for unkown gpu type
+     if "H100" in device_name or "H800" in device_name or "NVIDIA L20X" in device_name:
+         flops = 989e12
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/dist_utils.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/dist_utils.py
+index dcd5a15..e0fd519 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/dist_utils.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/dist_utils.py
+@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Union
+ import torch
+ from torch import distributed as dist
+ 
++from .import_utils import get_accelerator_type
++
+ 
+ if TYPE_CHECKING:
+     from torch.distributed import ProcessGroup
+@@ -29,7 +31,7 @@ def all_gather(tensor: "torch.Tensor", world_size: int) -> "torch.Tensor":
+     """
+     Gathers the tensor from all ranks and concats them along the first dim.
+     """
+-    output_tensor = torch.empty(world_size * tensor.numel(), dtype=tensor.dtype, device="cuda")
++    output_tensor = torch.empty(world_size * tensor.numel(), dtype=tensor.dtype, device=get_accelerator_type())
+     dist.all_gather_into_tensor(output_tensor, tensor)
+     return output_tensor.view(-1, *tensor.size()[1:])
+ 
+@@ -43,7 +45,7 @@ def all_reduce(
+     Performs all reduce in the given process group.
+     """
+     if not isinstance(data, torch.Tensor):
+-        data = torch.tensor(data, dtype=torch.float, device="cuda")
++        data = torch.tensor(data, dtype=torch.float, device=get_accelerator_type())
+ 
+     reduce_ops = {"mean": dist.ReduceOp.SUM, "sum": dist.ReduceOp.SUM, "max": dist.ReduceOp.MAX}
+     dist.all_reduce(data, op=reduce_ops[op], group=group)
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/helper.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/helper.py
+index 1c92c45..9b72ce9 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/helper.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/helper.py
+@@ -35,7 +35,7 @@ from ..distributed.parallel_state import get_parallel_state
+ from . import logging
+ from .count_flops import VeomniFlopsCounter
+ from .dist_utils import all_reduce
+-from .import_utils import is_torch_npu_available
++from .import_utils import get_accelerator_type, get_device_module, is_torch_npu_available
+ from .seqlen_pos_transform_utils import culen2len, pos2culen
+ 
+ 
+@@ -159,10 +159,12 @@ class EnvironMeter:
+         tokens_per_second = batch_tokens / delta_time
+         self.consume_tokens += batch_tokens
+ 
+-        # cuda memory
+-        allocated_memory = torch.cuda.max_memory_allocated()
+-        reserved_memory = torch.cuda.max_memory_reserved()
+-        num_alloc_retries = torch.cuda.memory_stats()["num_alloc_retries"]
++        # accelerator memory
++        device_module = get_device_module()
++        allocated_memory = device_module.max_memory_allocated()
++        reserved_memory = device_module.max_memory_reserved()
++        # XPU's memory_stats() has no num_alloc_retries counter.
++        num_alloc_retries = device_module.memory_stats().get("num_alloc_retries", 0)
+         allocated_memory, reserved_memory, num_alloc_retries = all_reduce(
+             (allocated_memory, reserved_memory, num_alloc_retries), op="max"
+         )
+@@ -243,8 +245,9 @@ def print_device_mem_info(prompt: str = "VRAM usage") -> None:
+     """
+     Logs VRAM info.
+     """
+-    memory_allocated = torch.cuda.memory_allocated() / (1024**3)
+-    max_memory_allocated = torch.cuda.max_memory_allocated() / (1024**3)
++    device_module = get_device_module()
++    memory_allocated = device_module.memory_allocated() / (1024**3)
++    max_memory_allocated = device_module.max_memory_allocated() / (1024**3)
+     logger.info_rank0(f"{prompt}: cur {memory_allocated:.2f}GB, max {max_memory_allocated:.2f}GB.")
+ 
+ 
+@@ -264,8 +267,8 @@ def empty_cache() -> None:
+     Collects system memory.
+     """
+     gc.collect()
+-    if torch.cuda.is_available():
+-        torch.cuda.empty_cache()
++    if get_accelerator_type() != "cpu":
++        get_device_module().empty_cache()
+ 
+ 
+ def get_cache_dir(path: Optional[str] = None) -> str:
+@@ -344,7 +347,7 @@ def dict2device(input_dict: dict):
+     output_dict = {}
+     for k, v in input_dict.items():
+         if isinstance(v, torch.Tensor):
+-            output_dict[k] = v.cuda()
++            output_dict[k] = v.to(get_accelerator_type())
+         elif isinstance(v, dict):
+             output_dict[k] = dict2device(v)
+         else:
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/import_utils.py b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/import_utils.py
+index dc7f15c..efb84c6 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/import_utils.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/lingbotvla/utils/import_utils.py
+@@ -58,6 +58,18 @@ def is_flash_attn_2_available() -> bool:
+     return _PACKAGE_FLAGS["flash_attn"]
+ 
+ 
++def resolve_attn_implementation(requested: str) -> str:
++    """Downgrade a flash-attention request to SDPA when flash_attn is missing.
++
++    flash_attn only ships CUDA kernels, so on XPU/CPU hosts the package is
++    absent and transformers raises ImportError while constructing the model.
++    SDPA covers the same code paths on those backends.
++    """
++    if requested == "flash_attention_2" and not is_flash_attn_2_available():
++        return "sdpa"
++    return requested
++
++
+ def is_liger_kernel_available() -> bool:
+     return _PACKAGE_FLAGS["liger_kernel"]
+ 
+@@ -66,6 +78,65 @@ def is_torch_npu_available() -> bool:
+     return _PACKAGE_FLAGS["torch_npu"]
+ 
+ 
++def is_torch_xpu_available() -> bool:
++    import torch
++
++    return hasattr(torch, "xpu") and torch.xpu.is_available()
++
++
++def get_accelerator_type() -> str:
++    """The torch device type of this host's accelerator.
++
++    Returns one of "npu", "cuda", "xpu" or "cpu". Much of the codebase spells
++    the accelerator "cuda"; use this to resolve that sentinel to the backend
++    actually present.
++    """
++    import torch
++
++    if is_torch_npu_available():
++        return "npu"
++    if torch.cuda.is_available():
++        return "cuda"
++    if is_torch_xpu_available():
++        return "xpu"
++    return "cpu"
++
++
++def get_device_module():
++    """The `torch.cuda`-alike module for this host's accelerator.
++
++    Exposes the usual `set_device` / `synchronize` / `memory_allocated` API, so
++    `torch.cuda.foo()` can be written `get_device_module().foo()`.
++    """
++    import torch
++
++    return getattr(torch, get_accelerator_type())
++
++
++def is_accelerator_tensor(tensor) -> bool:
++    """Whether the tensor lives on this host's accelerator (the `.is_cuda` analogue)."""
++    return tensor.device.type == get_accelerator_type()
++
++
++def get_dist_backend() -> str:
++    """The torch.distributed collective backend matching this accelerator."""
++    return {"cuda": "nccl", "xpu": "xccl", "npu": "hccl"}.get(get_accelerator_type(), "gloo")
++
++
++def resolve_device(device: str) -> str:
++    """Map the "cuda" sentinel onto the accelerator this host actually has.
++
++    Devices that name a backend explicitly ("cpu", "meta", "xpu:0", ...) are
++    returned untouched.
++    """
++    if device == "cuda" or device.startswith("cuda:"):
++        resolved = get_accelerator_type()
++        if resolved == "cuda":
++            return device
++        return device.replace("cuda", resolved, 1)
++    return device
++
++
+ def is_vescale_available() -> bool:
+     return _PACKAGE_FLAGS["vescale"]
+ 
+@@ -83,9 +154,8 @@ def is_diffusers_available() -> bool:
+ 
+ 
+ def is_fused_moe_available() -> bool:
+-    import torch
+-
+-    return torch.cuda.is_available() and _PACKAGE_FLAGS["triton"]
++    # The group-gemm kernels are Triton, so they also run on XPU via triton-xpu.
++    return get_accelerator_type() in ("cuda", "xpu") and _PACKAGE_FLAGS["triton"]
+ 
+ 
+ def is_video_audio_available() -> bool:
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/output/kuavo_lingbotvla_v2_depth/lingbotvla_cli.yaml b/kuavo_model/external_models/lingbot-vla-v2/output/kuavo_lingbotvla_v2_depth/lingbotvla_cli.yaml
+index a7212ce..2b93d03 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/output/kuavo_lingbotvla_v2_depth/lingbotvla_cli.yaml
++++ b/kuavo_model/external_models/lingbot-vla-v2/output/kuavo_lingbotvla_v2_depth/lingbotvla_cli.yaml
+@@ -30,15 +30,15 @@ data:
+   source_name: null
+   state_norm_type: none
+   text_keys: messages
+-  train_path: /media/ruichen/5fe8ed68-6ff6-464f-af10-a89b65c040cf/sim/test/test_merge/normal
++  train_path: /home/intel/Downloads/LET-KUAVO-VLA-1.0-Dataset/tasks/001-place-dumplings-into-tray/
+   train_size: 10000000
+-  use_future_image: false
++  use_future_image: true
+ model:
+   adanorm_time: true
+   attn_implementation: flash_attention_2
+   basic_modules: []
+   config_key: LingbotVLAV2Config
+-  config_path: /home/ruichen/.cache/huggingface/hub/models--robbyant--lingbot-vla-v2-6b/snapshots/11c703bf6a5c1f45b3b69168482da11fdbba53d7
++  config_path: /home/intel/workspace/LeTools-Learning/huggingface/LET-KUAVO-VLA-1.0-models/LET-KUAVO-VLA-1.0-models/model/hf_ckpt/
+   decoders: {}
+   encode_target: false
+   encoders: {}
+@@ -46,11 +46,11 @@ model:
+   force_use_huggingface: false
+   incremental_training: false
+   input_encoder: encoder
+-  model_path: /home/ruichen/.cache/huggingface/hub/models--robbyant--lingbot-vla-v2-6b/snapshots/11c703bf6a5c1f45b3b69168482da11fdbba53d7
++  model_path: /home/intel/workspace/LeTools-Learning/huggingface/LET-KUAVO-VLA-1.0-models/LET-KUAVO-VLA-1.0-models/model/hf_ckpt/
+   moe_implementation: fused
+   output_encoder: decoder
+   post_training: true
+-  tokenizer_path: /home/ruichen/Qwen3-VL-4B-Instruct
++  tokenizer_path: /home/intel/workspace/LeTools-Learning/huggingface/Qwen3-VL-4B-Instruct
+   use_lm_head: false
+   vit_attn_implementation: flash_attention_2
+   vlm_repo_id: null
+@@ -68,8 +68,8 @@ train:
+       ff_mult: 1
+       input_size: 224
+       model_type: MoRGBD
+-      moge_path: /home/ruichen/.cache/huggingface/hub/models--Ruicheng--moge-2-vitb-normal
+-      morgbd_path: /home/ruichen/.cache/huggingface/hub/models--robbyant--lingbot-vla-v2-6b/snapshots/11c703bf6a5c1f45b3b69168482da11fdbba53d7/depth/model.pt
++      moge_path: /home/intel/workspace/LeTools-Learning/huggingface/moge-2-vitb-normal/model.pt
++      morgbd_path: /home/intel/workspace/LeTools-Learning/huggingface/lingbot-vla-v2-6b/depth/model.pt
+       num_backbone_tokens: 256
+       num_heads: 4
+       num_layers: 1
+@@ -87,11 +87,11 @@ train:
+     video:
+       attention_mode: flex_block_causal
+       block_suffix_to_future_video: true
+-      ckpt_path: /home/ruichen/.cache/huggingface/hub/models--robbyant--lingbot-vla-v2-6b/snapshots/11c703bf6a5c1f45b3b69168482da11fdbba53d7/dino_video/teacher_step_10000.pth
++      ckpt_path: /home/intel/workspace/LeTools-Learning/huggingface/lingbot-vla-v2-6b/dino_video/teacher_step_10000.pth
+       cls_loss_type: mse
+       cls_loss_weight: 0.2
+       cls_pool: last
+-      config_path: /home/ruichen/.cache/huggingface/hub/models--robbyant--lingbot-vla-v2-6b/snapshots/11c703bf6a5c1f45b3b69168482da11fdbba53d7/dino_video/config.yaml
++      config_path: /home/intel/workspace/LeTools-Learning/huggingface/lingbot-vla-v2-6b/dino_video/config.yaml
+       cosine_loss_weight: 0.2
+       detach_image_feats: true
+       dim_head: 32
+@@ -141,23 +141,23 @@ train:
+   empty_cache_steps: 500
+   enable_activation_offload: false
+   enable_forward_prefetch: true
+-  enable_fp32: true
++  enable_fp32: false
+   enable_fsdp_offload: false
+   enable_full_determinism: false
+   enable_full_shard: false
+   enable_gradient_checkpointing: true
+   enable_manual_eager: false
+-  enable_mixed_precision: true
++  enable_mixed_precision: false
+   enable_profiling: false
+   enable_reentrant: false
+   enable_resume: true
+   expert_hidden_size: 768
+   expert_intermediate_size: 2752
+   expert_parallel_size: 1
+-  freeze_vision_encoder: false
++  freeze_vision_encoder: true
+   freeze_vit: false
+-  global_batch_size: 1
+-  gradient_accumulation_steps: 1
++  global_batch_size: 4
++  gradient_accumulation_steps: 4
+   init_device: cuda
+   load_checkpoint_path: null
+   loss_type: fm
+@@ -248,7 +248,7 @@ train:
+   token_shared_intermediate_size: 704
+   token_top_k: 4
+   tokenizer_max_length: 72
+-  train_expert_only: false
++  train_expert_only: true
+   train_state_proj: true
+   ulysses_parallel_size: 1
+   use_compile: true
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/requirements-xpu.txt b/kuavo_model/external_models/lingbot-vla-v2/requirements-xpu.txt
+new file mode 100644
+index 0000000..67c3377
+--- /dev/null
++++ b/kuavo_model/external_models/lingbot-vla-v2/requirements-xpu.txt
+@@ -0,0 +1,93 @@
++# requirements for Intel GPU (XPU) builds -- use instead of requirements.txt
++#
++# Install with:
++#   pip install -r requirements-xpu.txt --extra-index-url https://download.pytorch.org/whl/xpu
++#
++# NEVER `pip install triton` in this env: the CUDA `triton` wheel and `triton-xpu`
++# both write into site-packages/triton/, so installing or uninstalling one
++# silently deletes the other's files (leaves an empty namespace package and
++# "module 'triton' has no attribute 'language'").
++
++--extra-index-url https://download.pytorch.org/whl/xpu
++
++# --- PyTorch stack (XPU builds; the +xpu local version resolves only from the
++# --- index above, so this can never silently fall back to the CUDA wheel) ---
++#
++# Capped at 2.10 by lerobot 0.4.4 (torch<2.11, torchvision<0.26). All four
++# torch* packages are on matching 2.10 / 0.25 builds so there is no ABI skew.
++torch==2.10.0+xpu
++torchvision==0.25.0+xpu
++torchaudio==2.10.0+xpu
++torchdata==0.11.0
++triton-xpu==3.6.0   # exact pin declared by torch 2.10.0+xpu
++torchcodec>=0.7,<0.11
++
++# --- HuggingFace stack ---
++# Keeps requirements.txt's transformers/tokenizers/hub pins. transformers 4.57.3
++# is REQUIRED: transformers 5.x removed `no_init_weights`, which loader.py uses
++# at 4 call sites, and renamed AutoModelForVision2Seq.
++transformers==4.57.3
++tokenizers==0.22.2
++huggingface-hub==0.34.3
++safetensors>=0.4.3
++accelerate>=1.10,<2.0
++qwen-vl-utils==0.0.11
++peft==0.15.2
++
++# --- Robotics / dataset ---
++# lerobot 0.4.4, not 0.6.x: 0.5+ requires huggingface-hub>=1.0, which collides
++# with transformers 4.57.3 (needs <1.0). 0.4.4 wants transformers>=4.57.1,<5.0
++# and huggingface-hub>=0.34.2,<0.36 -- matching this repo's pins exactly, and it
++# keeps hf_transform_to_torch in lerobot.datasets.utils where the code expects it.
++lerobot==0.4.4
++numpydantic>=1.6          # imported by lingbotvla/utils/normalize.py, undeclared upstream
++
++# --- Scientific / array ---
++# numpy 2.x (not requirements.txt's 1.26.4): required by lerobot 0.4.4's deps.
++numpy>=2.0,<2.3
++scipy>=1.13
++pandas>=2.2
++pyarrow>=15
++datasets>=4.0,<5.0        # lerobot 0.4.4 requires >=4.0 (requirements.txt says 3.6.0)
++
++# --- Vision / media ---
++pillow>=11.0
++opencv-python-headless==4.11.0.86
++av==15.0.0
++imageio==2.34.2
++
++# --- Misc ---
++einops==0.8.1
++tqdm==4.67.1
++pyyaml==6.0.2
++blobfile==3.2.0
++wandb>=0.24,<0.25          # lerobot 0.4.4 requires this range (requirements.txt says 0.21.0)
++tensorboard==2.16.2
++sentencepiece==0.2.0
++protobuf>=3.20.3
++packaging==25.0
++ninja==1.11.1.4
++
++h5py==3.14.0
++jsonlines==4.0.0
++zstandard==0.23.0
++fsspec>=2024.6.1
++aiohttp>=3.12.15
++psutil==7.0.0
++ipdb==0.13.13
++rich==14.1.0
++matplotlib==3.10.3
++seaborn==0.13.2
++omegaconf==2.3.0
++msgpack==1.1.1
++websockets==15.0.1
++pyzmq                     # `zmq` in requirements.txt is the wrong package name
++
++# --- Depth distillation (train.align_params.depth) ---
++# MoGe's `moge.model.v2` imports utils3d at module scope, so without these the
++# import fails and build_depth_model() dies with `NameError: name 'v2' is not
++# defined`. Pin from lingbotvla/models/vla/vision_models/MoGe/requirements.txt.
++git+https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183
++trimesh==4.5.1
++moderngl==5.12.0
++plyfile==1.1.4
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/scripts/compute_norm_stats.py b/kuavo_model/external_models/lingbot-vla-v2/scripts/compute_norm_stats.py
+index 546f3c0..ec5c7de 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/scripts/compute_norm_stats.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/scripts/compute_norm_stats.py
+@@ -59,6 +59,14 @@ class NormComputeDataArguments(MyDataArguments):
+         default=True,
+         metadata={"help": "If merge chunk dim of action for norm compute."},
+     )
++    norm_compute_batch_size: int = field(
++        default=256,
++        metadata={
++            "help": "Frames per multiprocessing task. Independent of train.micro_batch_size: "
++            "RunningStats accumulates per row, so any value yields identical statistics, "
++            "but one task per frame floods the mp result queue with shared-memory objects."
++        },
++    )
+ 
+ 
+ @dataclass
+@@ -135,6 +143,14 @@ def compute_norm(dataset, batch_size, stats, state_norm_keys, acton_norm_keys, d
+ 
+     mp.set_start_method('fork', force=True)
+ 
++    # Keep batch_size well above 1 here. Every task return is a dict of torch
++    # tensors, which torch.multiprocessing passes by *sharing memory* rather than
++    # by value: one shared-memory object per tensor per task. At one frame per
++    # task (micro_batch_size=1) that is ~186k objects, which exhausts the
++    # ancillary-data path ("received 0 items of ancdata") under the default
++    # 'file_descriptor' strategy and the mmap path ("Cannot allocate memory")
++    # under 'file_system', regardless of ulimit -n. Batching is free: RunningStats
++    # accumulates per row, so the resulting statistics are unchanged.
+     all_batch_indices = get_batch_indices(data_ids, batch_size)
+     total_batches = len(all_batch_indices) # Total number of batches
+ 
+@@ -249,7 +265,7 @@ if __name__ == "__main__":
+     chunk_size = args.data.chunk_size
+     
+     ratio = args.data.data_ratio_for_norm_compute
+-    compute_norm(dataset, args.train.micro_batch_size, stats, state_norm_keys, acton_norm_keys,
++    compute_norm(dataset, args.data.norm_compute_batch_size, stats, state_norm_keys, acton_norm_keys,
+                  delta_norm, ratio=ratio, rank=rank, world_size=world_size,
+                  num_workers=args.data.num_workers, norm_merge_chunk_dim=args.data.norm_merge_chunk_dim)
+ 
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/tasks/vla/train_lingbotvla.py b/kuavo_model/external_models/lingbot-vla-v2/tasks/vla/train_lingbotvla.py
+index 2cc2102..b6412b1 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/tasks/vla/train_lingbotvla.py
++++ b/kuavo_model/external_models/lingbot-vla-v2/tasks/vla/train_lingbotvla.py
+@@ -35,6 +35,7 @@ from lingbotvla.utils import helper
+ from lingbotvla.utils.async_hf_checkpoint import AsyncHFCheckpointSaver
+ from lingbotvla.utils.arguments import EvalArguments, DataArguments, ModelArguments, TrainingArguments, parse_args, save_args
+ from lingbotvla.utils.dist_utils import all_reduce
++from lingbotvla.utils.import_utils import get_accelerator_type, get_device_module, get_dist_backend
+ from lingbotvla.models.config_registry import get_config_registry
+ 
+ from lingbotvla.models.vla.vision_models.module_utils import (
+@@ -333,8 +334,9 @@ def main():
+     args = parse_args(Arguments)
+     logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
+     logger.info_rank0(json.dumps(asdict(args), indent=2))
+-    torch.cuda.set_device(f"cuda:{args.train.local_rank}")
+-    dist.init_process_group(backend="nccl")
++    device_type = get_accelerator_type()
++    get_device_module().set_device(f"{device_type}:{args.train.local_rank}")
++    dist.init_process_group(backend=get_dist_backend())
+     helper.set_seed(args.train.seed, args.train.enable_full_determinism)
+     if args.train.local_rank == 0:
+         helper.enable_third_party_logging()
+@@ -354,6 +356,7 @@ def main():
+         cp_size=args.train.context_parallel_size,
+         ulysses_size=args.train.ulysses_parallel_size,
+         dp_mode=args.train.data_parallel_mode,
++        device_type=device_type,
+     )
+ 
+     logger.info_rank0("Prepare model")
+@@ -698,6 +701,14 @@ def main():
+         args.train.enable_activation_offload, args.train.enable_gradient_checkpointing, args.train.activation_gpu_limit
+     )
+     model.train()
++    # Float inputs arrive from the collator in fp32 and nothing inside the model casts them:
++    # embed_suffix() does `state_emb = self.state_proj(state)` and takes `dtype = state.dtype`
++    # (modeling_lingbot_vla.py:1132-1135). On a sharded host FSDP2's MixedPrecisionPolicy
++    # casts module forward inputs to param_dtype, but FSDP is skipped when fsdp_size == 1, so
++    # with bf16 weights the batch has to be cast here or every action-side Linear raises
++    # "expected mat1 and mat2 to have the same dtype". No-op when the model is fp32.
++    model_param_dtype = next(model.parameters()).dtype
++    logger.info_rank0(f"Casting floating-point batch inputs to model dtype: {model_param_dtype}.")
+     logger.info(
+         f"rank{args.train.local_rank} Start training, train_steps: {args.train.train_steps}, epochs: {args.train.num_train_epochs}"
+     )
+@@ -751,7 +762,7 @@ def main():
+             future_video_current_dino = None
+             future_video_current_rgb, future_video_target_rgb = None, None
+             ignore_batch_num = 0
+-            torch.cuda.synchronize()
++            get_device_module().synchronize()
+             start_time = time.time()
+             for micro_batch in micro_batches:
+                 future_video_targets = None
+@@ -760,23 +771,28 @@ def main():
+                 future_video_current_dino = None
+                 dataset_names = micro_batch.pop('rep_id', None)
+                 environ_meter.add(micro_batch)
+-                micro_batch = {
+-                    k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
+-                }
++                def _to_device(v):
++                    if not isinstance(v, torch.Tensor):
++                        return v
++                    v = v.to(device_type, non_blocking=True)
++                    # bool/int tensors (masks, token ids) and uint8 PIL batches must keep their dtype
++                    return v.to(model_param_dtype) if v.is_floating_point() else v
++
++                micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}
+                 future_video_effective_fps = micro_batch.pop('future_video_effective_fps', None)
+                 depth_forward_time = 0
+                 if use_depth_align:
+                     with torch.no_grad():
+-                        # torch.cuda.synchronize()
++                        # get_device_module().synchronize()
+                         depth_start_time = time.time()
+                         pil_images = micro_batch.pop('pil_images', None)
+                         future_pil_images = micro_batch.pop('future_pil_images', None) if (use_future_depth or use_future_video) else None
+-                        with torch.autocast("cuda", dtype=torch.bfloat16):
++                        with torch.autocast(device_type, dtype=torch.bfloat16):
+                             depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
+                             if use_future_depth:
+                                 future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
+                         if use_future_video:
+-                            with torch.autocast("cuda", dtype=torch.bfloat16):
++                            with torch.autocast(device_type, dtype=torch.bfloat16):
+                                 future_video_target_bundle = get_video_target(
+                                     video_teacher,
+                                     pil_images,
+@@ -794,11 +810,11 @@ def main():
+                                     future_video_targets = future_video_target_bundle
+                             future_video_current_rgb = pil_images
+                             future_video_target_rgb = future_pil_images
+-                        # torch.cuda.synchronize()
++                        # get_device_module().synchronize()
+                         depth_forward_time = time.time() - depth_start_time
+ 
+                 with model_fwd_context:
+-                    # torch.cuda.synchronize()
++                    # get_device_module().synchronize()
+                     model_outputs = model(
+                         **micro_batch,
+                         depth_targets=depth_targets,
+@@ -826,7 +842,7 @@ def main():
+                         loss, vla_loss, depth_loss, future_depth_loss, future_video_loss, seq_wise_loss, loss_log, depth_preds, future_depth_preds, future_video_preds, future_video_current_preds = model_outputs
+                     else:
+                         raise ValueError(f"Unexpected model output length: {len(model_outputs)}")
+-                    # torch.cuda.synchronize()
++                    # get_device_module().synchronize()
+ 
+                     loss = loss / len(micro_batches)
+                     vla_loss = vla_loss / len(micro_batches)
+@@ -909,7 +925,7 @@ def main():
+             total_depth_loss = total_depth_loss / depth_loss_weight
+             total_future_depth_loss = total_future_depth_loss / future_depth_loss_weight
+             total_future_video_loss = total_future_video_loss / future_video_loss_weight
+-            torch.cuda.synchronize()
++            get_device_module().synchronize()
+             delta_time = time.time() - start_time
+             all_lrs = lr_scheduler.get_last_lr()
+             if args.train.use_moe_expert_lr and len(all_lrs) > 1:
+@@ -1200,7 +1216,7 @@ def main():
+         data_loader_tqdm.close()
+     if args.train.global_rank == 0:
+         writer.close()
+-    torch.cuda.synchronize()
++    get_device_module().synchronize()
+     # release memory
+     del optimizer, lr_scheduler
+     helper.empty_cache()
+diff --git a/kuavo_model/external_models/lingbot-vla-v2/train.sh b/kuavo_model/external_models/lingbot-vla-v2/train.sh
+index e407121..70e4f6f 100644
+--- a/kuavo_model/external_models/lingbot-vla-v2/train.sh
++++ b/kuavo_model/external_models/lingbot-vla-v2/train.sh
+@@ -1,26 +1,62 @@
+ #!/bin/bash
+ 
+ set -x
++# Without pipefail the exit status of the pipeline below is tee's, which is
++# always 0 -- that silently masks torchrun crashes and reports success.
++set -o pipefail
+ 
+ export TOKENIZERS_PARALLELISM=false
+-export HF_HUB_OFFLINE=1 
+-export HF_DATASETS_OFFLINE=1 
+-export TRANSFORMERS_OFFLINE=1 
+-export HF_HUB_DISABLE_TELEMETRY=1 
+-export DISABLE_TELEMETRY=1 
+-
+-if [ -z "$CUDA_VISIBLE_DEVICES" ]; then
+-  NPROC_PER_NODE=$(nvidia-smi -L | wc -l)
++export HF_HUB_OFFLINE=1
++export HF_DATASETS_OFFLINE=1
++export TRANSFORMERS_OFFLINE=1
++export HF_HUB_DISABLE_TELEMETRY=1
++export DISABLE_TELEMETRY=1
++
++# Resolve the number of ranks. Precedence: explicit NPROC_PER_NODE override, then
++# a visible-device mask, then autodetection (Intel XPU, then CUDA). We resolve an
++# integer rather than passing torchrun the "xpu"/"gpu" device type so the count
++# is visible in the log -- on a host with both a discrete Arc and an iGPU, letting
++# torchrun autodetect can spawn a rank per device.
++if [ -n "$NPROC_PER_NODE" ]; then
++  : # caller-supplied, use as-is
++elif [ -n "$ZE_AFFINITY_MASK" ]; then
++  NPROC_PER_NODE=$(echo "$ZE_AFFINITY_MASK" | tr ',' '\n' | grep -c .)
++elif [ -n "$CUDA_VISIBLE_DEVICES" ]; then
++  NPROC_PER_NODE=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | grep -c .)
+ else
+-  NPROC_PER_NODE=$(echo $CUDA_VISIBLE_DEVICES | tr ',' '\n' | wc -l)
++  NPROC_PER_NODE=$(python -c 'import torch
++n = torch.xpu.device_count() if hasattr(torch, "xpu") else 0
++print(n or torch.cuda.device_count())' 2>/dev/null)
+ fi
+-echo "Using NPROC_PER_NODE=$NPROC_PER_NODE GPUs"
++
++case "$NPROC_PER_NODE" in
++  ''|*[!0-9]*)
++    echo "ERROR: could not determine device count (got '${NPROC_PER_NODE}')." >&2
++    echo "Is the conda env active? Override with NPROC_PER_NODE=<n>." >&2
++    exit 1
++    ;;
++  0)
++    echo "ERROR: no XPU or CUDA device visible to torch." >&2
++    exit 1
++    ;;
++esac
++
++echo "Using NPROC_PER_NODE=$NPROC_PER_NODE device(s)"
+ NNODES=${NNODES:=1}
+-NPROC_PER_NODE=${NPROC_PER_NODE:=$NPROC_PER_NODE}
+ NODE_RANK=${NODE_RANK:=0}
+ MASTER_ADDR=${MASTER_ADDR:=0.0.0.0}
+ MASTER_PORT=${MASTER_PORT:=62500}
++LOG_FILE=${LOG_FILE:=log.txt}
+ 
+ 
+ torchrun --nnodes=$NNODES --nproc-per-node $NPROC_PER_NODE --node-rank $NODE_RANK \
+-  --master-addr=$MASTER_ADDR --master-port=$MASTER_PORT $@ 2>&1 | tee log.txt
++  --master-addr=$MASTER_ADDR --master-port=$MASTER_PORT "$@" 2>&1 | tee "$LOG_FILE"
++status=$?
++
++set +x
++if [ $status -ne 0 ]; then
++  echo "FAILED: torchrun exited with status $status (see $LOG_FILE)" >&2
++else
++  echo "OK: torchrun exited 0"
++fi
++exit $status
+-- 
+2.43.0
+
