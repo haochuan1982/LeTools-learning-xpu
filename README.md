@@ -1,8 +1,11 @@
 # LeTools-Learning on Intel XPU
 
-Training the LET-KUAVO VLA (`lingbot-vla-v2`) model on Intel Arc GPUs (XPU) with PyTorch.
+Training the LET-KUAVO VLA (`lingbot-vla-v2`) model on Intel Arc GPUs (XPU) with PyTorch, and running inference on Intel Arc GPUs with the checkpoint trained there.
 
-This repository pins [LeTools-Learning](https://github.com/LejuRobotics/LeTools-Learning) as a submodule and applies a patch (`0001-train-enable.patch`) that enables training on the Intel XPU backend.
+This repository pins [LeTools-Learning](https://github.com/LejuRobotics/LeTools-Learning) as a submodule and applies two patches:
+
+- `0001-train-enable.patch` enables training on the Intel XPU backend.
+- `0002-inference-enable.patch` enables inference on the Intel XPU backend (device-agnostic seeding, device selection, and synchronization/timing in `deploy/lingbot_vla_v2_policy.py`, plus client/server settings in `configs/deploy/deploy.yaml`).
 
 ## Tested Environment
 
@@ -22,6 +25,8 @@ cd LeTools-learning-xpu
 git submodule update --init --remote LeTools-Learning
 cd LeTools-Learning
 git am ../0001-train-enable.patch
+# Only needed for inference (section 8); can be applied now or later
+git am ../0002-inference-enable.patch
 ```
 
 ## 2. Install Miniforge and Create the Environment
@@ -121,7 +126,122 @@ PYTHONPATH=$PWD bash train.sh scripts/compute_norm_stats.py ./configs/vla/kuavo/
 PYTHONPATH=$PWD bash train.sh tasks/vla/train_lingbotvla.py ./configs/vla/kuavo/kuavo_real.yaml
 ```
 
+## 8. Inference with the Intel Arc Trained Checkpoint
+
+Inference runs as three processes on two hosts:
+
+| Process | Role | Host |
+| --- | --- | --- |
+| `deploy.py` | Launches the MuJoCo simulator (in the Leju container), which publishes joint states, camera images, depth and gripper state as ROS topics | Ubuntu 20.04 + ROS1 Noetic |
+| `kuavo_deploy/eval.py` | Subscribes to those topics, converts observations to LeRobot style, and sends them to `kuavo_server` | Same host as `deploy.py` |
+| `kuavo_server/launch.py` | Loads the Intel Arc trained checkpoint on the XPU and returns actions | Ubuntu 24.04 + Intel Arc GPU |
+
+The split exists because the Intel dGPU driver is only supported on newer Ubuntu releases such as 24.04, while the ROS1 side needs Ubuntu 20.04. The two hosts talk over the network (`server_host` / `server_port`).
+
+Inference uses these files produced by training, all under `kuavo_model/external_models/lingbot-vla-v2` of the `LeTools-Learning` checkout:
+
+| Item | Path |
+| --- | --- |
+| Trained checkpoint | `output/kuavo_lingbotvla_v2_depth/checkpoints/` (use a `global_step_<N>/hf_ckpt` folder) |
+| Train config | `configs/vla/kuavo/kuavo_real.yaml` |
+| Normalization stats | `assets/norm_stats/kuavo.json` |
+| Tokenizer / VLM | `Qwen3-VL-4B-Instruct` (downloaded in step 5) |
+
+### 8.1 Deploy `kuavo_server` (Ubuntu 24.04, Intel Arc, PyTorch + XPU)
+
+1. Set up the environment by completing steps 1–4 above (including `0002-inference-enable.patch`).
+
+2. Edit `configs/server/launcher.yaml` (in the `LeTools-Learning` root), in the `lingbotvla2` adapter entry. Example:
+
+   ```diff
+    adapter: lingbot_vla_v2
+    env:
+      mode: conda
+   -  conda_env: lingbotvla2
+   +  conda_env: letools
+    args:
+   -  checkpoint: /path/to/lingbot-vla-v2/hf_ckpt/model
+   -  training_config_path: ""
+   -  qwen3vl_path: /path/to/Qwen3-VL-4B-Instruct
+   -  robot_norm_path: /path/to/kuavo_norm.json
+   +  checkpoint: <LeTools-Learning>/kuavo_model/external_models/lingbot-vla-v2/output/kuavo_lingbotvla_v2_depth/checkpoints/global_step_40000/hf_ckpt   # required: folder containing *.safetensors
+   +  training_config_path: <LeTools-Learning>/kuavo_model/external_models/lingbot-vla-v2/configs/vla/kuavo/kuavo_real.yaml
+   +  qwen3vl_path: <your above Qwen3-VL-4B-Instruct folder>/Qwen3-VL-4B-Instruct
+   +  robot_norm_path: <LeTools-Learning>/kuavo_model/external_models/lingbot-vla-v2/assets/norm_stats/kuavo.json   # required
+      robot_config_path: ""    # empty -> kuavo_server/configs/lingbotvla_v2/kuavo.yaml
+      which_arm: both
+   ```
+
+   Replace `<LeTools-Learning>` with the absolute path of your checkout, and `global_step_40000` with the step you want to serve.
+
+3. Start the server:
+
+   ```bash
+   conda activate letools
+   python kuavo_server/launch.py lingbotvla2
+   ```
+
+### 8.2 Deploy `eval.py` (Ubuntu 20.04, ROS1 Noetic)
+
+1. Set up the environment:
+
+   ```bash
+   git clone https://github.com/haochuan1982/LeTools-learning-xpu.git
+   cd LeTools-learning-xpu
+
+   git submodule update --init --remote LeTools-Learning
+   cd LeTools-Learning
+   git am ../*.patch
+
+   # Install Miniforge
+   wget https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+   bash Miniforge3-Linux-x86_64.sh -b -p $HOME/miniforge3
+   $HOME/miniforge3/bin/conda init bash
+   # Restart your shell (or `source ~/.bashrc`) so `conda` is on PATH.
+
+   # Create and activate the environment
+   conda create -n letools python=3.12
+   conda activate letools
+   ```
+
+2. Edit `configs/deploy/deploy.yaml`:
+
+   ```yaml
+   inference:
+     policy_type: client       # external model server; pretrained_path is ignored
+     server_host: <your kuavo_server host ip>   # IP/hostname of the 24.04 host running kuavo_server
+     server_port: 5555         # must match the server port
+     api_token: ""             # must match the server api_token (empty = no auth)
+   ```
+
+   `0002-inference-enable.patch` already sets simulation defaults (`inference_env: sim`, `platform_type: "4pro"`, `eef_type: rq2f85`, `image_size: [640, 480]`, `camera_encoding: jpeg`). For a real robot, change them as described in the comments of that file.
+
+3. Run `eval.py` (after the simulator in 8.3 is up, with `kuavo_server` running):
+
+   ```bash
+   python kuavo_deploy/eval.py
+   ```
+
+### 8.3 Launch the Simulator (same host as `eval.py`)
+
+1. Follow the 仿真推理 (simulation inference) section of the official guide to set up the container: https://www.letools.lejurobot.com/docs.html#tutorials/inference.md
+
+2. On the host shell, allow the container to open GUI windows, then enter the container:
+
+   ```bash
+   xhost +local:root
+   docker exec -it <container name> zsh
+   ```
+
+3. Inside the container shell, start MuJoCo:
+
+   ```bash
+   python3 deploy.py
+   ```
+
 ## Notes
 
 - All commands in steps 4–7 are run from `LeTools-Learning/kuavo_model/external_models/lingbot-vla-v2`.
 - The XPU-specific dependencies live in `requirements-xpu.txt`, added by `0001-train-enable.patch`.
+- The XPU inference changes live in `deploy/lingbot_vla_v2_policy.py` and `configs/deploy/deploy.yaml`, added by `0002-inference-enable.patch`.
+- Section 8 commands for `kuavo_server` and `eval.py` run from the `LeTools-Learning` repository root.
