@@ -7,16 +7,16 @@ This repository pins [LeTools-Learning](https://github.com/LejuRobotics/LeTools-
 - `0001-train-enable.patch` enables training on the Intel XPU backend.
 - `0002-inference-enable.patch` enables inference on the Intel XPU backend (device-agnostic seeding, device selection, and synchronization/timing in `deploy/lingbot_vla_v2_policy.py`, plus client/server settings in `configs/deploy/deploy.yaml`).
 
-## Tested Environment
+## 1. Training
+
+### Tested Environment
 
 | Component | Details |
 | --- | --- |
 | OS | Ubuntu 24.04.4 |
-| CPU | Intel 12th Gen Core |
+| CPU | Intel 12th Gen Core (not required; training runs mostly on the GPU, so other CPUs should work) |
 | Memory | 32 GB |
 | GPU | Intel Arc Pro B70 |
-
-## 1. Training
 
 ### 1.1 Clone and Apply the Patch
 
