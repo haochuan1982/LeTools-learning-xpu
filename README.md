@@ -16,7 +16,9 @@ This repository pins [LeTools-Learning](https://github.com/LejuRobotics/LeTools-
 | Memory | 32 GB |
 | GPU | Intel Arc Pro B70 |
 
-## 1. Clone and Apply the Patch
+## 1. Training
+
+### 1.1 Clone and Apply the Patch
 
 ```bash
 git clone https://github.com/haochuan1982/LeTools-learning-xpu.git
@@ -25,11 +27,11 @@ cd LeTools-learning-xpu
 git submodule update --init --remote LeTools-Learning
 cd LeTools-Learning
 git am ../0001-train-enable.patch
-# Only needed for inference (section 8); can be applied now or later
+# Only needed for inference (section 2); can be applied now or later
 git am ../0002-inference-enable.patch
 ```
 
-## 2. Install Miniforge and Create the Environment
+### 1.2 Install Miniforge and Create the Environment
 
 ```bash
 # Install Miniforge
@@ -45,14 +47,14 @@ conda activate letools
 pip install -U "huggingface_hub[cli]"
 ```
 
-## 3. Install the Intel GPU Driver and Deep Learning Essentials
+### 1.3 Install the Intel GPU Driver and Deep Learning Essentials
 
 Install the Intel GPU driver and the Intel Deep Learning Essentials, then set up PyTorch for XPU, following the official guides:
 
 - Intel GPU driver / Deep Learning Essentials: https://dgpu-docs.intel.com/installation-guides/index.html
 - PyTorch XPU getting started: https://docs.pytorch.org/docs/2.14/notes/get_start_xpu.html
 
-## 4. Install `lingbot-vla-v2`
+### 1.4 Install `lingbot-vla-v2`
 
 ```bash
 cd kuavo_model/external_models/lingbot-vla-v2
@@ -61,7 +63,7 @@ pip install -r requirements-xpu.txt --extra-index-url https://download.pytorch.o
 pip install -e . --no-deps
 ```
 
-## 5. Download Model Weights
+### 1.5 Download Model Weights
 
 From the `lingbot-vla-v2` directory, download the required models with the Hugging Face CLI:
 
@@ -74,10 +76,10 @@ hf download robbyant/lingbot-vla-v2-6b           --force-download --local-dir ./
 
 > Some models may be gated. Run `hf auth login` first if a download requires authentication.
 
-## 6. Configure Paths
+### 1.6 Configure Paths
 
 Edit `configs/vla/kuavo/kuavo_real.yaml` and point the model, tokenizer, dataset, and
-depth/video checkpoint paths at the locations you downloaded in step 5. The example below
+depth/video checkpoint paths at the locations you downloaded in 1.5. The example below
 uses absolute paths — adjust them to match your machine.
 
 ```diff
@@ -114,7 +116,7 @@ uses absolute paths — adjust them to match your machine.
        attention_mode: flex_block_causal
 ```
 
-## 7. Training
+### 1.7 Training
 
 Compute normalization statistics, then start training:
 
@@ -126,7 +128,7 @@ PYTHONPATH=$PWD bash train.sh scripts/compute_norm_stats.py ./configs/vla/kuavo/
 PYTHONPATH=$PWD bash train.sh tasks/vla/train_lingbotvla.py ./configs/vla/kuavo/kuavo_real.yaml
 ```
 
-## 8. Inference with the Intel Arc Trained Checkpoint
+## 2. Inference with the Intel Arc Trained Checkpoint
 
 Inference runs as three processes on two hosts:
 
@@ -145,11 +147,11 @@ Inference uses these files produced by training, all under `kuavo_model/external
 | Trained checkpoint | `output/kuavo_lingbotvla_v2_depth/checkpoints/` (use a `global_step_<N>/hf_ckpt` folder) |
 | Train config | `configs/vla/kuavo/kuavo_real.yaml` |
 | Normalization stats | `assets/norm_stats/kuavo.json` |
-| Tokenizer / VLM | `Qwen3-VL-4B-Instruct` (downloaded in step 5) |
+| Tokenizer / VLM | `Qwen3-VL-4B-Instruct` (downloaded in 1.5) |
 
-### 8.1 Deploy `kuavo_server` (Ubuntu 24.04, Intel Arc, PyTorch + XPU)
+### 2.1 Deploy `kuavo_server` (Ubuntu 24.04, Intel Arc, PyTorch + XPU)
 
-1. Set up the environment by completing steps 1–4 above (including `0002-inference-enable.patch`).
+1. Set up the environment by completing 1.1–1.4 above (including `0002-inference-enable.patch`).
 
 2. Edit `configs/server/launcher.yaml` (in the `LeTools-Learning` root), in the `lingbotvla2` adapter entry. Example:
 
@@ -181,7 +183,7 @@ Inference uses these files produced by training, all under `kuavo_model/external
    python kuavo_server/launch.py lingbotvla2
    ```
 
-### 8.2 Deploy `eval.py` (Ubuntu 20.04, ROS1 Noetic)
+### 2.2 Deploy `eval.py` (Ubuntu 20.04, ROS1 Noetic)
 
 1. Set up the environment:
 
@@ -216,13 +218,13 @@ Inference uses these files produced by training, all under `kuavo_model/external
 
    `0002-inference-enable.patch` already sets simulation defaults (`inference_env: sim`, `platform_type: "4pro"`, `eef_type: rq2f85`, `image_size: [640, 480]`, `camera_encoding: jpeg`). For a real robot, change them as described in the comments of that file.
 
-3. Run `eval.py` (after the simulator in 8.3 is up, with `kuavo_server` running):
+3. Run `eval.py` (after the simulator in 2.3 is up, with `kuavo_server` running):
 
    ```bash
    python kuavo_deploy/eval.py
    ```
 
-### 8.3 Launch the Simulator (same host as `eval.py`)
+### 2.3 Launch the Simulator (same host as `eval.py`)
 
 1. Follow the 仿真推理 (simulation inference) section of the official guide to set up the container: https://www.letools.lejurobot.com/docs.html#tutorials/inference.md
 
@@ -241,7 +243,7 @@ Inference uses these files produced by training, all under `kuavo_model/external
 
 ## Notes
 
-- All commands in steps 4–7 are run from `LeTools-Learning/kuavo_model/external_models/lingbot-vla-v2`.
+- All commands in sections 1.4–1.7 are run from `LeTools-Learning/kuavo_model/external_models/lingbot-vla-v2`.
 - The XPU-specific dependencies live in `requirements-xpu.txt`, added by `0001-train-enable.patch`.
 - The XPU inference changes live in `deploy/lingbot_vla_v2_policy.py` and `configs/deploy/deploy.yaml`, added by `0002-inference-enable.patch`.
-- Section 8 commands for `kuavo_server` and `eval.py` run from the `LeTools-Learning` repository root.
+- Section 2 commands for `kuavo_server` and `eval.py` run from the `LeTools-Learning` repository root.
