@@ -1,0 +1,208 @@
+From 019edb85dbd110f627b06be82b69f99fcd5f931f Mon Sep 17 00:00:00 2001
+From: Chen Haochuan Z <haochuan.z.chen@intel.com>
+Date: Mon, 26 Oct 2026 15:41:49 +0800
+Subject: [PATCH 3/3] inference for eval.py
+
+---
+ kuavo_deploy/config.py                    |  4 ++++
+ kuavo_deploy/kuavo_env/KuavoBaseRosEnv.py |  7 +++++--
+ kuavo_deploy/kuavo_env/KuavoRealEnv.py    |  5 ++++-
+ kuavo_deploy/kuavo_env/KuavoSimEnv.py     |  5 ++++-
+ kuavo_deploy/kuavo_service/client.py      |  2 +-
+ kuavo_deploy/src/eval/real_async_test.py  |  9 +++++++--
+ kuavo_deploy/src/eval/real_single_test.py | 11 ++++++++---
+ kuavo_deploy/src/eval/sim_auto_test.py    | 10 +++++++---
+ 8 files changed, 40 insertions(+), 13 deletions(-)
+
+diff --git a/kuavo_deploy/config.py b/kuavo_deploy/config.py
+index bc48032..7905c58 100644
+--- a/kuavo_deploy/config.py
++++ b/kuavo_deploy/config.py
+@@ -295,6 +295,10 @@ class ConfigInference:
+     epoch: int = 1
+     max_episode_steps: int = 1000
+     task_prompt: str = ""
++    # policy_type=client: where kuavo_server/serve.py is running
++    server_host: str = "localhost"
++    server_port: int = 5555
++    api_token: str = ""  # must match the server's --api_token; empty = no auth
+ 
+     async_inference: bool = False
+     async_control_hz: float = 0.0
+diff --git a/kuavo_deploy/kuavo_env/KuavoBaseRosEnv.py b/kuavo_deploy/kuavo_env/KuavoBaseRosEnv.py
+index eb37fb3..77950c0 100644
+--- a/kuavo_deploy/kuavo_env/KuavoBaseRosEnv.py
++++ b/kuavo_deploy/kuavo_env/KuavoBaseRosEnv.py
+@@ -1,7 +1,10 @@
+ #!/usr/bin/env python3
+ import rospy
+ import numpy as np
+-from cv_bridge import CvBridge
++try:
++    from cv_bridge import CvBridge
++except Exception:  # cv_bridge is built for python3.8 + numpy1; not needed here (images are decoded with cv2)
++    CvBridge = None
+ from sensor_msgs.msg import CompressedImage, JointState
+ from geometry_msgs.msg import Twist
+ import cv2
+@@ -39,7 +42,7 @@ class KuavoBaseRosEnv(gym.Env):
+         self.control_signal_manager = ControlSignalManager()
+         
+         # 初始化其他组件
+-        self.bridge = CvBridge()
++        self.bridge = CvBridge() if CvBridge is not None else None
+         self._set_observation_space()
+         self._set_action_space()
+         self._init_kuavo_sdk()
+diff --git a/kuavo_deploy/kuavo_env/KuavoRealEnv.py b/kuavo_deploy/kuavo_env/KuavoRealEnv.py
+index 1a133f8..c072483 100644
+--- a/kuavo_deploy/kuavo_env/KuavoRealEnv.py
++++ b/kuavo_deploy/kuavo_env/KuavoRealEnv.py
+@@ -1,7 +1,10 @@
+ #!/usr/bin/env python3
+ import rospy
+ import numpy as np
+-from cv_bridge import CvBridge
++try:
++    from cv_bridge import CvBridge
++except Exception:  # cv_bridge is built for python3.8 + numpy1; not needed here (images are decoded with cv2)
++    CvBridge = None
+ from sensor_msgs.msg import CompressedImage, JointState
+ from std_msgs.msg import Float32, Float32MultiArray,Float64MultiArray,Int32
+ from std_msgs.msg import Bool
+diff --git a/kuavo_deploy/kuavo_env/KuavoSimEnv.py b/kuavo_deploy/kuavo_env/KuavoSimEnv.py
+index a992c1e..1ae3c7c 100644
+--- a/kuavo_deploy/kuavo_env/KuavoSimEnv.py
++++ b/kuavo_deploy/kuavo_env/KuavoSimEnv.py
+@@ -1,7 +1,10 @@
+ #!/usr/bin/env python3
+ import rospy
+ import numpy as np
+-from cv_bridge import CvBridge
++try:
++    from cv_bridge import CvBridge
++except Exception:  # cv_bridge is built for python3.8 + numpy1; not needed here (images are decoded with cv2)
++    CvBridge = None
+ from sensor_msgs.msg import CompressedImage, JointState
+ from std_msgs.msg import Float32, Float32MultiArray,Float64MultiArray,Int32
+ from std_msgs.msg import Bool
+diff --git a/kuavo_deploy/kuavo_service/client.py b/kuavo_deploy/kuavo_service/client.py
+index ac700db..be5b346 100644
+--- a/kuavo_deploy/kuavo_service/client.py
++++ b/kuavo_deploy/kuavo_service/client.py
+@@ -236,7 +236,7 @@ class ExternalRobotInferenceClient(BaseInferenceClient):
+ # policy client
+ class PolicyClient:
+     def __init__(self, host="localhost", port=5555, task_prompt="robot manipulation", api_token=None):
+-        self.policy = ExternalRobotInferenceClient(host=host, port=port)
++        self.policy = ExternalRobotInferenceClient(host=host, port=port, api_token=api_token)
+         self.task_prompt = str(task_prompt).strip()
+         self._pending_actions: list[torch.Tensor] = []
+ 
+diff --git a/kuavo_deploy/src/eval/real_async_test.py b/kuavo_deploy/src/eval/real_async_test.py
+index a70efca..3dbb613 100644
+--- a/kuavo_deploy/src/eval/real_async_test.py
++++ b/kuavo_deploy/src/eval/real_async_test.py
+@@ -283,14 +283,16 @@ class RtcActionQueue(ActionChunkBuffer):
+             return action
+ 
+ 
+-def setup_policy(pretrained_path, policy_type, device, task_prompt: str):
++def setup_policy(pretrained_path, policy_type, device, task_prompt: str,
++                 server_host="localhost", server_port=5555, api_token=None):
+     if device.type == "cpu":
+         log_model.warning("Using CPU for inference, this may be slow.")
+         time.sleep(3)
+ 
+     if policy_type == "client":
+         preprocessor, postprocessor = lambda obs: obs, lambda action: action
+-        return PolicyClient(task_prompt=task_prompt), preprocessor, postprocessor, None
++        return PolicyClient(host=server_host, port=server_port, task_prompt=task_prompt,
++                            api_token=api_token), preprocessor, postprocessor, None
+ 
+     policy, preprocessor, postprocessor, pretrained_model_dir = load_native_policy_bundle(
+         pretrained_path=pretrained_path,
+@@ -677,6 +679,9 @@ def kuavo_eval_async(config: KuavoConfig, env) -> None:
+         policy_type,
+         device,
+         task_prompt=task_prompt,
++        server_host=cfg.server_host,
++        server_port=cfg.server_port,
++        api_token=cfg.api_token or None,
+     )
+ 
+     if cfg.async_control_hz and cfg.async_control_hz > 0:
+diff --git a/kuavo_deploy/src/eval/real_single_test.py b/kuavo_deploy/src/eval/real_single_test.py
+index 76a775f..1560cb6 100644
+--- a/kuavo_deploy/src/eval/real_single_test.py
++++ b/kuavo_deploy/src/eval/real_single_test.py
+@@ -90,7 +90,8 @@ def save_rollout_video(output_path: Path, frames: list[np.ndarray], fps: int | f
+         imageio.mimsave(str(gif_path), frames, fps=fps)
+ 
+ 
+-def setup_policy(pretrained_path, policy_type, device=torch.device("cuda"), task_prompt="robot manipulation"):
++def setup_policy(pretrained_path, policy_type, device=torch.device("cuda"), task_prompt="robot manipulation",
++                 server_host="localhost", server_port=5555, api_token=None):
+     """
+     Set up and load the policy model.
+     
+@@ -108,7 +109,8 @@ def setup_policy(pretrained_path, policy_type, device=torch.device("cuda"), task
+     
+     if policy_type == 'client':
+         preprocessor, postprocessor = lambda obs: obs, lambda action: action
+-        return PolicyClient(task_prompt=task_prompt), preprocessor, postprocessor, None
++        return PolicyClient(host=server_host, port=server_port, task_prompt=task_prompt,
++                            api_token=api_token), preprocessor, postprocessor, None
+ 
+     policy, preprocessor, postprocessor, pretrained_model_dir = load_native_policy_bundle(
+         pretrained_path=pretrained_path,
+@@ -145,7 +147,10 @@ def main(config: KuavoConfig, env: gym.Env):
+     
+     task_prompt = getattr(cfg, 'task_prompt', "robot manipulation")
+ 
+-    policy, preprocessor, postprocessor, pretrained_model_dir = setup_policy(pretrained_path, policy_type, device, task_prompt=task_prompt)
++    policy, preprocessor, postprocessor, pretrained_model_dir = setup_policy(
++        pretrained_path, policy_type, device, task_prompt=task_prompt,
++        server_host=cfg.server_host, server_port=cfg.server_port, api_token=cfg.api_token or None,
++    )
+ 
+     # Initialize evaluation environment to render two observation types:
+     # an image of the scene and state/position of the agent.
+diff --git a/kuavo_deploy/src/eval/sim_auto_test.py b/kuavo_deploy/src/eval/sim_auto_test.py
+index ea20935..2b5bcdc 100644
+--- a/kuavo_deploy/src/eval/sim_auto_test.py
++++ b/kuavo_deploy/src/eval/sim_auto_test.py
+@@ -141,7 +141,8 @@ def check_control_signals():
+ 
+ 
+     
+-def setup_policy(pretrained_path, policy_type, device=torch.device("cuda"), task_prompt="robot manipulation"):
++def setup_policy(pretrained_path, policy_type, device=torch.device("cuda"), task_prompt="robot manipulation",
++                 server_host="localhost", server_port=5555, api_token=None):
+     """
+     Set up and load the policy model.
+     
+@@ -159,7 +160,8 @@ def setup_policy(pretrained_path, policy_type, device=torch.device("cuda"), task
+     
+     if policy_type == 'client':
+         preprocessor, postprocessor = lambda obs: obs, lambda action: action
+-        return PolicyClient(task_prompt=task_prompt), preprocessor, postprocessor, None
++        return PolicyClient(host=server_host, port=server_port, task_prompt=task_prompt,
++                            api_token=api_token), preprocessor, postprocessor, None
+ 
+     policy, preprocessor, postprocessor, pretrained_model_dir = load_native_policy_bundle(
+         pretrained_path=pretrained_path,
+@@ -347,7 +349,9 @@ def kuavo_eval_autotest(config: KuavoConfig):
+     task_prompt = getattr(cfg, 'task_prompt', "robot manipulation")
+ 
+     policy, preprocessor, postprocessor, pretrained_model_dir = setup_policy(
+-        pretrained_path, policy_type, device, task_prompt=task_prompt
++        pretrained_path, policy_type, device, task_prompt=task_prompt,
++        server_host=cfg.server_host, server_port=cfg.server_port,
++        api_token=cfg.api_token or None,
+     )
+     
+     # first reset
+-- 
+2.25.1
+
